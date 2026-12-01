@@ -1,0 +1,125 @@
+# Changelog
+
+All notable changes to this project are documented here.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
+and the project uses [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.2.0] - 2026-12-23
+
+The bot now sees where tokens really launch, can't spend more than you allow,
+and records everything so you can tell whether its filter is right.
+
+### Upgrading from 0.1.0
+1. `git pull && make setup` creates the new `recorder/.env`; your other `.env`
+   files are not touched.
+2. To follow Pump.fun, set `SCANNER_SOURCES=pumpswap,raydium_v4` in
+   `solana-scanner/.env` and `ALLOW_TOKEN_2022=safe` in `risk-guard/.env`.
+   Without both, the bot keeps watching only Raydium V4, about one pool a day.
+3. Trading live? Check the new account limits below: they are on by default.
+4. Update all services together (`make pull up`). They now talk over Redis
+   Streams, which 0.1.0 services don't read. Scripts that used `PUBLISH` to
+   send a signal must use `XADD`.
+
+### Changed
+- **Account limits are on by default** (#47): 5 open positions, 1 SOL spent and
+  0.1 SOL lost per 24h. If you trade larger amounts, raise them in
+  `solana-executor/.env`; `0` turns one off.
+- **`MIN_LIQUIDITY_SOL`** (risk-guard, default 20): tokens whose launch pool
+  holds less SOL, or can't be measured, are rejected.
+- SELLs are no longer aborted by price impact: a stop loss could never leave a
+  collapsing token. `MAX_SELL_PRICE_IMPACT_PCT` brings a limit back.
+- risk-guard reads the chain at `confirmed` instead of `finalized`, about 13s
+  fresher.
+- **Redis Streams** replace Pub/Sub between services (#32): one consumer group
+  per service, acknowledgement after processing, pending messages re-delivered
+  after a crash. Messages are still mirrored to Pub/Sub (`PUBSUB_MIRROR`).
+  Inject by hand with `XADD <stream> '*' data '<json>'`.
+- The dashboard replays recent history from the streams after a restart.
+
+### Added
+- **recorder** (#46): keeps every signal, decision, trade, error and position
+  value in Postgres, across restarts and outages. It also saves the price of
+  every analyzed token, rejected ones included, up to 24h later.
+  `make report` uses that to show whether the risk filter is choosing well;
+  `make psql` opens the database.
+- Decisions carry `blocked_by` (stable filter names) and `metrics.price_usd`.
+- Kill switch: `make pause` / `make resume`, shown on the dashboard.
+- **Pump.fun graduations (PumpSwap)** as a scanner source (#31), 30 to 50
+  new tokens an hour against one a day on Raydium V4. Turn it on with
+  `SCANNER_SOURCES=pumpswap,raydium_v4`; without the variable nothing changes.
+  Pools not created by Pump.fun, or priced in a fake "SOL", are ignored.
+- risk-guard understands graduated tokens: their pool is not counted as a
+  whale, and their burned LP counts as locked.
+- `ALLOW_TOKEN_2022=safe`: accept Token-2022 mints whose extensions are all
+  harmless. Needed for Pump.fun tokens; `true` and `false` work as before.
+- Decisions carry `source` and `metrics.token_extensions`.
+- **On-chain confirmation** (#45): in live mode a fill is only recorded after
+  the transaction is confirmed on your RPC, using the token amount that really
+  moved. Failed or dropped transactions go to `trade_errors`
+  (`stage: "confirm"`). If the RPC can't answer within
+  `CONFIRM_TIMEOUT_SECONDS` (default 90), the fill is kept and marked
+  `unconfirmed`, so the position still has a stop loss.
+- `MAX_SIGNAL_AGE_SECONDS` (executor, default 30): stale trade signals are
+  never executed after downtime; they go to `trade_errors` with `stage: "stale"`.
+
+### Fixed
+- The scanner published the wrong mint (the pool's LP token) for about 1 in 5
+  new pools, and silently lost pools whose transaction wasn't readable on the
+  first try (#24). Replaying 54 real pool creations: 30 correct before, 54 now.
+  It also no longer blocks the async runtime on RPC calls and skips failed
+  transactions.
+- scanner and risk-guard can read version 1 transactions.
+- position-manager no longer sends a SELL on every tick while waiting for the
+  fill: one SELL per `SELL_RETRY_SECONDS` (default 30), with the pending state
+  persisted across restarts (#23).
+
+### Security
+- docker compose no longer publishes the Redis port. It was open to the whole
+  local network, and anyone who can publish to it can make the executor trade.
+  To run a service outside Docker, add `docker-compose.dev.yml`.
+- API keys are scrubbed from executor RPC errors before they are logged or
+  published to `trade_errors`.
+- API keys are scrubbed from risk-guard and scanner error logs (RPC client
+  errors used to print the full RPC URL, including the key).
+
+## [0.1.0] - 2026-12-04
+
+First public release.
+
+### Added
+- **Pipeline**: `solana-scanner` (Raydium V4 pool listener, Rust), `risk-guard`
+  (on-chain risk scoring + Jupiter Ultra quote, Rust), `solana-executor`
+  (Jupiter Ultra order/sign/execute, Go) and `position-manager`
+  (TP / SL / trailing / max-hold, Go), wired through Redis.
+- **Paper trading**: `DRY_RUN=true` simulates fills from real quotes and never signs
+  or sends a transaction; it is the default in the `.env.example` templates (#26).
+- **Live dashboard**: read-only web UI on `127.0.0.1:8080` with open positions
+  (live PnL), risk decisions and trades over SSE, plus `scripts/demo-events.sh`.
+- **`trade_errors` channel**: failed or aborted trades (order, price impact,
+  sign, execute) are published there.
+- Prebuilt multi-arch (amd64 / arm64) images on GHCR, published on every tag.
+- `Makefile`, `docker-compose.dry-run.yml`, CI (Go, Rust, gitleaks, compose),
+  dependabot, issue / PR templates, EN + pt-BR docs.
+
+### Fixed
+- A swap that failed on-chain was recorded as a fill and opened a phantom
+  position (#22).
+- The AMM pool vault was counted in the top-10 holder concentration, so the
+  risk-guard rejected almost every new token (#25). The excluded share is
+  reported as `metrics.pool_pct`.
+- Jupiter Ultra `priceImpact` is a percentage, but it was compared with
+  fractional limits, so `MAX_PRICE_IMPACT_PCT=0.25` meant 0.25% and most trades
+  were aborted. Both services now read `priceImpactPct` (#44).
+- The risk-guard kept failing its liquidity check when the taker wallet had
+  insufficient funds; it now uses the quote Ultra still returns (#44).
+
+[Unreleased]: https://github.com/Sanpeta/trading-crypto-solana/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Sanpeta/trading-crypto-solana/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/Sanpeta/trading-crypto-solana/releases/tag/v0.1.0
+
+
+---
+
+📡 daily picks: [https://194-242-56-10.sslip.io/m/gh](https://194-242-56-10.sslip.io/m/gh)

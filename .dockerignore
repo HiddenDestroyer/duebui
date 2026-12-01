@@ -1,0 +1,30 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+.git
+.github
+**/.DS_Store
+**/.vscode
+**/.idea
+*.md
+
+# Rust
+**/target
+**/incremental
+**/*.rlib
+**/*.rmeta
+**/*.o
+**/*.d
+
+# Go
+**/*.exe
+**/*.out
+**/bin
+**/dist
+
+# env/secrets — env vars are injected at runtime via docker compose `env_file`,
+# they must never be baked into an image layer (including the builder stage).
+**/.env
+**/.env.*
+!**/.env.example
+**/*keypair*.json
+**/id.json
+*.log

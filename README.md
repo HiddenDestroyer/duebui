@@ -1,0 +1,666 @@
+> 📊 **free trading signals — daily picks** · [daily picks](https://194-242-56-10.sslip.io/m/gh)
+
+<div align="center">
+
+# ⚡ trading-crypto-solana
+
+**An open-source, event-driven pipeline for trading Solana memecoins — built in Rust 🦀 and Go 🐹.**
+
+Detects new pools in real time → runs on-chain risk checks → executes through Jupiter Ultra → manages exits with TP / SL / trailing stop.
+
+[![CI](https://github.com/Sanpeta/trading-crypto-solana/actions/workflows/ci.yml/badge.svg)](https://github.com/Sanpeta/trading-crypto-solana/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Sanpeta/trading-crypto-solana?sort=semver)](https://github.com/Sanpeta/trading-crypto-solana/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+![Rust](https://img.shields.io/badge/Rust-2021%2F2024-orange?logo=rust)
+![Go](https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go)
+![Solana](https://img.shields.io/badge/Solana-mainnet-9945FF?logo=solana)
+![Redis](https://img.shields.io/badge/Redis-Pub%2FSub-DC382D?logo=redis)
+[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
+
+[English](README.md) · [Português (BR)](README.pt-BR.md)
+
+</div>
+
+<p align="center"><img src="docs/assets/dashboard.png" alt="Live dashboard: open positions with PnL, risk decisions and trades" width="900"></p>
+
+---
+
+> [!WARNING]
+> **This software trades real money on mainnet.** Memecoins are extremely risky; most eventually go to zero, and no automated check can catch every rug pull. This project is intended for **educational and research purposes** and comes with **no warranty** (see [LICENSE](LICENSE)). It is **not financial advice**.
+> Always use a **dedicated hot wallet** that holds only money you are willing to lose.
+
+---
+
+## 📚 Table of contents
+
+- [Why this project?](#-why-this-project)
+- [Features](#-features)
+- [Architecture](#-architecture)
+- [Services](#-services)
+- [Message contracts (Redis)](#-message-contracts-redis)
+- [Risk engine](#-risk-engine)
+- [Exit strategy](#-exit-strategy)
+- [Quick start](#-quick-start)
+- [Paper trading (DRY_RUN)](#-paper-trading-dry_run)
+- [Configuration reference](#-configuration-reference)
+- [Running without Docker](#-running-without-docker)
+- [Security](#-security)
+- [Known limitations](#-known-limitations)
+- [Roadmap](#-roadmap)
+- [Project structure](#-project-structure)
+- [Contributing](#-contributing)
+- [License](#-license)
+
+---
+
+## 💡 Why this project?
+
+Most Solana trading bots are either closed-source paid Telegram bots that hold your keys, or a single
+1 000-line script that is impossible to audit. This repository takes a different approach:
+
+- **Small, single-purpose services** — each fits in a single file you can read in minutes.
+- **Self-custody** — your private key never leaves your machine; only the executor sees it.
+- **Glass-box decisions** — every approve/reject is published with its score, reasons and metrics.
+- **Polyglot by design** — Rust where latency and Solana SDK support matter, Go where simplicity matters.
+- **Pluggable** — services communicate only through Redis channels, so you can swap or add one in any language.
+
+## ✨ Features
+
+| | |
+|---|---|
+| 🔭 **Real-time discovery** | WebSocket `logsSubscribe` on Pump.fun graduations (PumpSwap) and new Raydium AMM V4 pools; choose sources with `SCANNER_SOURCES` |
+| 🛡️ **On-chain risk checks** | Mint/freeze authority, dangerous Token-2022 extensions, top-10 holder concentration, dev-wallet share, LP burn % |
+| 💧 **Liquidity check** | Real Jupiter Ultra quote for *your* trade size → rejects high price impact |
+| 📝 **Auditable decisions** | Every decision (score + reasons + metrics) published to `trade_decisions` |
+| 🚀 **Execution via Jupiter Ultra** | `/order` → local signing → `/execute` (MEV protection, auto slippage & priority fees) |
+| 🧪 **Paper trading** | `DRY_RUN=true` (the default in the templates): real quotes, simulated fills, **nothing is signed** |
+| 📈 **Position management** | Take profit, stop loss, trailing stop and max hold time, marked to market every N seconds |
+| 📊 **Live dashboard** | Read-only web UI at `localhost:8080`: open positions with live PnL, every risk decision and trade, streamed over SSE |
+| 📼 **Permanent record** | Every signal, decision and trade in Postgres. `make report` shows what happened to approved **and** rejected tokens |
+| ♻️ **Crash-safe state** | Open positions persisted in Redis (`positions`, `pos:<mint>`) and reloaded on restart |
+| 🐳 **One command to run** | `docker compose up` — Redis, Postgres and 6 services |
+
+## 🏗 Architecture
+
+```mermaid
+flowchart LR
+    RPC[(Solana RPC<br/>HTTP + WSS)]
+    JUP[(Jupiter<br/>Ultra API)]
+
+    subgraph pipeline [" "]
+      direction LR
+      S["🔭 solana-scanner<br/><sub>Rust</sub>"]
+      R["🛡️ risk-guard<br/><sub>Rust</sub>"]
+      E["🚀 solana-executor<br/><sub>Go</sub>"]
+      P["📈 position-manager<br/><sub>Go</sub>"]
+    end
+
+    RPC -- logsSubscribe --> S
+    S -- trade_signal_raw --> R
+    R -- "trade_signal (BUY)" --> E
+    X["📼 recorder<br/><sub>Go · read-only</sub>"] --> PG[(Postgres)]
+    R -. every stream .-> X
+    R -. trade_decisions .-> D["📊 dashboard<br/><sub>Go · read-only</sub>"]
+    E -. "trade_fills / trade_errors" .-> D
+    E -- trade_fills --> P
+    P -- "trade_signal (SELL)" --> E
+
+    R <-- quotes --> JUP
+    E <-- "order / execute" --> JUP
+    P <-- quotes --> JUP
+    R <-- account data --> RPC
+```
+
+All arrows between services are **Redis Streams** with one consumer group per service: a message published
+while a service is down (or crashes mid-processing) is delivered when it comes back. Every message is also
+mirrored to a Pub/Sub channel of the same name, so `redis-cli SUBSCRIBE` keeps working. Redis is the only shared
+dependency.
+
+To inject a message by hand: `XADD <stream> '*' data '<json>'`. The executor drops trade signals older than
+`MAX_SIGNAL_AGE_SECONDS` (default 30), so a stale BUY is never replayed after downtime.
+
+**Lifecycle of a trade**
+
+1. `solana-scanner` sees a Pump.fun graduation or a new Raydium V4 pool → fetches the tx → publishes the new mint to `trade_signal_raw`.
+2. `risk-guard` reads the mint account, holders, LP and a Jupiter quote → scores it → publishes **PASS** to `trade_signal` or **REJECT** to `trade_reject` (and always to `trade_decisions`).
+3. `solana-executor` receives the BUY → gets an Ultra order → signs it locally → executes → waits for the on-chain confirmation → publishes a **fill** to `trade_fills`.
+4. `position-manager` opens a position from the fill → re-quotes it every `CHECK_INTERVAL_SECONDS` → when an exit rule triggers it publishes a **SELL** to `trade_signal`.
+5. The executor sells → publishes a SELL fill → the position is closed and removed from Redis.
+
+## 🧩 Services
+
+| Service | Lang | Consumes | Produces | Needs private key? |
+|---|---|---|---|---|
+| [`solana-scanner`](solana-scanner/src/main.rs) | Rust | Solana WSS logs | `trade_signal_raw` | ❌ |
+| [`risk-guard`](risk-guard/src/main.rs) | Rust | `trade_signal_raw` | `trade_signal`, `trade_reject`, `trade_decisions` | ❌ |
+| [`solana-executor`](solana-executor/main.go) | Go | `trade_signal` | `trade_fills`, `trade_errors` | ✅ **only this one** |
+| [`position-manager`](position-manager/main.go) | Go | `trade_fills` | `trade_signal` (SELL) | ❌ |
+| [`dashboard`](dashboard/main.go) | Go | `trade_decisions`, `trade_fills`, `trade_errors`, `pos:*` | web UI on `127.0.0.1:8080` | ❌ |
+| [`recorder`](recorder/main.go) | Go | every stream, `pos:*` | Postgres | ❌ |
+
+## 📨 Message contracts (Redis)
+
+<details open>
+<summary><b><code>trade_signal_raw</code></b> — scanner → risk-guard</summary>
+
+```json
+{ "mint": "<TOKEN_MINT>", "sig": "<POOL_INIT_TX_SIGNATURE>", "source": "pumpswap_create_pool", "ts": 1767225600 }
+```
+
+A plain string containing only the mint is also accepted.
+</details>
+
+<details>
+<summary><b><code>trade_signal</code></b> — risk-guard / position-manager → executor</summary>
+
+```jsonc
+// BUY (risk-guard publishes just the mint as a plain string — treated as BUY)
+"<TOKEN_MINT>"
+
+// or explicit JSON
+{ "action": "BUY", "mint": "<TOKEN_MINT>" }
+
+// SELL — amount is in token base units (required)
+{ "action": "SELL", "mint": "<TOKEN_MINT>", "amount": "813498" }
+```
+</details>
+
+<details>
+<summary><b><code>trade_fills</code></b> — executor → position-manager</summary>
+
+```json
+{
+  "action": "BUY",
+  "mint": "<TOKEN_MINT>",
+  "inAmount": "9998000",
+  "outAmount": "813498",
+  "inUsdValue": 1.92,
+  "outUsdValue": 1.90,
+  "signature": "<TX_SIGNATURE>",
+  "ts": 1767225601,
+  "dryRun": false
+}
+```
+</details>
+
+<details>
+<summary><b><code>trade_errors</code></b> — executor → dashboards / alerts</summary>
+
+Published when a trade does **not** go through (quote failed, price impact too high, signing failed, or the
+swap failed on-chain). A failed trade never produces a fill.
+
+```json
+{ "action": "BUY", "mint": "<TOKEN_MINT>", "stage": "execute", "status": "Failed", "code": -1, "error": "...", "signature": "<TX_SIGNATURE>", "ts": 1767225601 }
+```
+
+`stage` is one of `guard` (an account limit, named in `status`), `order`, `price_impact`, `sign`, `execute`, `confirm`, `stale`.
+
+**On-chain confirmation** (`stage: "confirm"`): after Ultra accepts a trade, the executor checks it on your own RPC.
+
+| `status` | Meaning | Fill published? |
+|---|---|---|
+| — (no error) | Confirmed; token amounts come from the real balance change | ✅ |
+| `failed` | The transaction landed with an error | ❌ |
+| `dropped` | Never landed within `CONFIRM_TIMEOUT_SECONDS` | ❌ |
+| `unknown` | The RPC was down or lagging, so nobody can tell | ⚠️ yes, with `"unconfirmed": true` |
+
+`unknown` still produces a fill on purpose: Ultra reported success, so the tokens are most likely in the wallet,
+and without a fill they would sit there with no stop loss.
+</details>
+
+<details>
+<summary><b><code>trade_decisions</code> / <code>trade_reject</code></b> — risk-guard audit trail</summary>
+
+```json
+{
+  "mint": "<TOKEN_MINT>",
+  "sig": "<POOL_INIT_TX_SIGNATURE>",
+  "source": "pumpswap_create_pool",
+  "pass": false,
+  "score": -32,
+  "blocked_by": ["top10"],
+  "reasons": ["Top10 muito concentrado: 62.10% > 35.00%"],
+  "metrics": {
+    "token_program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    "mint_authority": null,
+    "freeze_authority": null,
+    "supply_raw": "1000000000000000",
+    "decimals": 6,
+    "top10_pct": 0.621,
+    "pool_pct": 0.18,
+    "dev_wallet_pct": null,
+    "price_usd": 0.0000198,
+    "ultra_price_impact": 0.04,
+    "ultra_slippage_bps": 300,
+    "ultra_fees_sol": { "signature": 0.000005, "priority": 0.0001, "rent": 0.002, "est_total_in_plus_fees": 0.012105 },
+    "liquidity_sol": 68.4,
+    "lp_mint_guess": "<LP_MINT>",
+    "lp_locked_pct": 0.99
+  }
+}
+```
+</details>
+
+**Redis keys** (position-manager): `positions` (set of open mints) and `pos:<mint>` (hash: `amount`, `entryUsd`, `entryTs`, `peakPnlPct`).
+
+## 🛡 Risk engine
+
+`risk-guard` starts each mint at score `0` and applies:
+
+| Check | Pass | Fail | Hard fail? |
+|---|---:|---:|:---:|
+| Mint owner is SPL Token / Token-2022 | — | −50 (stops) | ✅ |
+| Token-2022 allowed by `ALLOW_TOKEN_2022` ² | +2 | −40 | ✅ |
+| `mintAuthority` revoked | +10 | −80 | ✅ |
+| `freezeAuthority` revoked | +8 | −60 | ✅ |
+| Supply > 0 | — | −30 | |
+| Top-10 holders ≤ `MAX_TOP10_PCT` ¹ | +10 | −50 | ✅ |
+| Dev wallet ≤ `MAX_DEV_WALLET_PCT` (optional) | +3 | −25 | |
+| Ultra price impact ≤ `MAX_PRICE_IMPACT` | +8 | −35 | ✅ |
+| SOL in the launch pool ≥ `MIN_LIQUIDITY_SOL` ³ | +5 | −40 | ✅ |
+| Ultra quote available | — | −10 / −3 | |
+| LP burned (incinerator) ≥ `MIN_LP_LOCKED_PCT` | +10 | −5 (or −40 if `REQUIRE_LP_LOCKED`) | if required |
+
+¹ Token accounts owned by liquidity, not by people, are **excluded** from the top-10: the Raydium AMM V4
+authority (pool vaults), the token's Pump.fun graduation pool and the incinerator, plus any owner listed in
+`EXCLUDED_HOLDER_OWNERS`. Their combined share is reported as `metrics.pool_pct`. Other PumpSwap pools are **not**
+excluded: a creator can open one, park half the supply there and withdraw it later.
+
+² Every current Pump.fun token is a Token-2022 mint, so `false` rejects all of them. `safe` accepts a mint only when
+all its extensions are descriptive (metadata, groups). Anything else is rejected, including extension types this
+version doesn't know: transfer fees and hooks, permanent delegates, pausable mints… The list is in
+`metrics.token_extensions`.
+
+³ Read from the pool's SOL vault, for Pump.fun graduations and Raydium V4 pools priced in SOL. Liquidity that can't be
+measured counts as insufficient. Of 44 graduations sampled, 18 had under 2 SOL left right after graduating; the other
+26 had more than 20.
+
+For graduated tokens the LP check passes: Pump.fun burns the pool's LP tokens at graduation.
+
+A mint is **approved** when there is **no hard fail** and the **score ≥ 0**. A per-mint cooldown
+(`MINT_COOLDOWN_SECS`) prevents re-analyzing the same token.
+
+### Is the filter right?
+
+The `recorder` keeps following every analyzed token, **rejected ones included**, and saves its price 1m, 5m, 15m, 1h,
+6h and 24h after the decision. `make report` (or `make report DAYS=30`) then shows:
+
+- what happened to the tokens it approved, next to the ones it rejected;
+- for tokens stopped by a **single** filter, what that filter alone kept out. If they mostly went up, it is too strict.
+
+Look at it before changing a limit. Rows with fewer than 30 tokens are marked, because they say more about luck.
+
+## 📉 Exit strategy
+
+`position-manager` computes `pnl = (quote_out_usd − entry_usd) / entry_usd` every `CHECK_INTERVAL_SECONDS`
+and sells when the first rule matches:
+
+| Rule | Env | Default | Trigger |
+|---|---|---|---|
+| ⏳ Max hold | `MAX_HOLD_SECONDS` | `600` | position age ≥ limit |
+| 🛑 Stop loss | `STOP_LOSS_PCT` | `0.10` | pnl ≤ −10% |
+| ✅ Take profit | `TAKE_PROFIT_PCT` | `0.20` | pnl ≥ +20% |
+| 📉 Trailing stop | `TRAIL_ACTIVATE_PCT` / `TRAIL_DROP_PCT` | `0.10` / `0.06` | peak ≥ +10% **and** pnl dropped ≥ 6 p.p. from peak |
+
+## 🚀 Quick start
+
+### Prerequisites
+
+- [Docker](https://docs.docker.com/get-docker/) + Docker Compose v2
+- A Solana RPC with WebSocket support (e.g. [Helius](https://helius.dev), Triton, QuickNode — the public RPC is too slow and rate-limited)
+- A [Jupiter API key](https://portal.jup.ag)
+- *Only for live trading:* a **new, dedicated** Solana wallet funded with a small amount of SOL
+
+### 1. Clone
+
+```bash
+git clone https://github.com/Sanpeta/trading-crypto-solana.git
+cd trading-crypto-solana
+```
+
+### 2. Create your env files from the templates
+
+```bash
+make setup
+```
+
+(Without `make`: `cp .env.example .env` and `cp <service>/.env.example <service>/.env` for each service.)
+
+Fill in your RPC URLs and Jupiter API key. Everything else has sane defaults, and the executor starts in
+**`DRY_RUN=true`**, so no wallet is needed yet. These files are git-ignored — **never commit them**.
+
+### 3. Run
+
+Prebuilt multi-arch images (amd64 / arm64) are published to GHCR on every release, so nothing needs to compile:
+
+```bash
+make pull up      # docker compose pull && docker compose up -d
+make logs
+```
+
+Prefer building from source? `docker compose up -d --build`. To pin a release: `TAG=0.2.0 docker compose up -d`.
+`make up-dry` forces the executor into paper trading whatever its `.env` says. Run `make` to list every command.
+
+### 4. Watch what is happening
+
+Open the dashboard at **http://localhost:8080**. Want to see it without mainnet? Run
+`docker compose up -d redis dashboard && scripts/demo-events.sh --seed-positions`
+(and `scripts/demo-events.sh --clean` afterwards).
+
+Or straight from Redis:
+
+```bash
+# every risk decision, with reasons and metrics
+docker exec -it solana-redis redis-cli SUBSCRIBE trade_decisions
+
+# executed trades / failed trades
+docker exec -it solana-redis redis-cli SUBSCRIBE trade_fills trade_errors
+
+# open positions
+docker exec -it solana-redis redis-cli SMEMBERS positions
+```
+
+Stop everything with `docker compose down` (add `-v` to also wipe the Redis volume and the saved positions).
+
+## 🧪 Paper trading (DRY_RUN)
+
+With `DRY_RUN=true` in `solana-executor/.env` (the template default) the whole pipeline runs for real
+(scanner, risk checks, Jupiter quotes, TP/SL/trailing) but the executor **never signs or sends a transaction**:
+
+- BUY/SELL get a real Ultra quote, and the price-impact check still applies.
+- The quote becomes a simulated fill with `"dryRun": true` and a `DRYRUN-…` signature.
+- `position-manager` tracks the position with live PnL and logs it with a `[DRY]` prefix.
+- No private key, no wallet and no RPC are needed by the executor.
+
+You can also push a token through by hand:
+
+```bash
+# run the risk checks on any mint
+docker exec -it solana-redis redis-cli XADD trade_signal_raw '*' data '{"mint":"<ANY_TOKEN_MINT>"}'
+# simulate a buy
+docker exec -it solana-redis redis-cli XADD trade_signal '*' data '{"action":"BUY","mint":"<ANY_TOKEN_MINT>"}'
+```
+
+### Going live
+
+When you have watched the bot long enough: create a **dedicated hot wallet**, put its key in
+`solana-executor/.env`, set `DRY_RUN=false` and restart the executor. The startup log shows
+`💰 Carteira ativa: <pubkey>` instead of the `🧪 DRY_RUN` banner.
+
+> [!CAUTION]
+> With `DRY_RUN=false`, every message on `trade_signal` **places a real order**.
+
+## ⚙️ Configuration reference
+
+Every service reads environment variables (from its own `.env` locally, or via `env_file` in docker compose).
+Full annotated templates live in each `*/.env.example`. Fractions are decimals: `0.25` = 25%.
+
+<details>
+<summary><b>solana-scanner</b></summary>
+
+| Variable | Required | Default | Description |
+|---|:---:|---|---|
+| `SOLANA_RPC_URL` | ✅ | — | HTTP RPC endpoint |
+| `SOLANA_WSS_URL` | ✅ | — | WebSocket RPC endpoint |
+| `REDIS_ADDR` | | `redis://localhost:6379` | Redis URL |
+| `REDIS_CHANNEL` | | `trade_signal_raw` | Output channel |
+| `SCANNER_SOURCES` | | `raydium_v4` | Comma-separated: `pumpswap`, `raydium_v4` (the template ships with both) |
+| `RUST_LOG` | | — | Log level (`info` recommended) |
+</details>
+
+<details>
+<summary><b>risk-guard</b></summary>
+
+| Variable | Required | Default | Description |
+|---|:---:|---|---|
+| `SOLANA_RPC_URL` | ✅ | — | HTTP RPC endpoint |
+| `RISK_TAKER_PUBKEY` | | — | **Public** key of the buying wallet (optional; improves the Ultra quote) |
+| `JUP_API_KEY` | | — | Jupiter API key (without it the liquidity check is skipped, −5) |
+| `JUP_BASE` | | `https://api.jup.ag` | Jupiter base URL |
+| `REDIS_ADDR` | | `redis://localhost:6379` | Redis URL |
+| `TRADE_SIGNAL_RAW_CHANNEL` | | `trade_signal_raw` | Input channel |
+| `TRADE_SIGNAL_CHANNEL` | | `trade_signal` | Approved output |
+| `TRADE_REJECT_CHANNEL` | | `trade_reject` | Rejected output |
+| `TRADE_DECISIONS_CHANNEL` | | `trade_decisions` | Audit output |
+| `INPUT_MINT` | | WSOL | Mint used to pay in the simulated quote |
+| `AMOUNT_LAMPORTS` | | `1000000` | Simulated trade size |
+| `MAX_TOP10_PCT` | | `0.35` | Max top-10 holder concentration (excluding pool vaults) |
+| `EXCLUDED_HOLDER_OWNERS` | | — | Extra owners to exclude from the top-10 (comma-separated) |
+| `MAX_PRICE_IMPACT` | | `0.15` | Max price impact |
+| `MIN_LIQUIDITY_SOL` | | `20` | Min SOL in the token's launch pool; `0` disables |
+| `ALLOW_TOKEN_2022` | | `false` | `safe` accepts only harmless extensions, `true` accepts all, `false` none (the template ships with `safe`) |
+| `REQUIRE_LP_LOCKED` | | `false` | Make the LP-burn check a hard fail |
+| `MIN_LP_LOCKED_PCT` | | `0.95` | Min share of LP held by the incinerator |
+| `DEV_WALLET_PUBKEY` | | — | Optional wallet to watch |
+| `MAX_DEV_WALLET_PCT` | | `0.03` | Max share held by that wallet |
+| `MINT_COOLDOWN_SECS` | | `600` | Ignore repeated mints for N seconds |
+| `RUST_LOG` | | — | Log level |
+</details>
+
+<details>
+<summary><b>solana-executor</b></summary>
+
+| Variable | Required | Default | Description |
+|---|:---:|---|---|
+| `DRY_RUN` | | `false` ² | Simulate fills from quotes; never sign or send |
+| `SOLANA_PRIVATE_KEY` | live | — | Base58 private key of the **hot wallet** |
+| `SOLANA_RPC_URL` | live | — | HTTP RPC endpoint |
+| `INPUT_MINT` | ✅ | — | Mint used to buy (WSOL) |
+| `AMOUNT_LAMPORTS` | ✅ | — | Amount spent on each BUY |
+| `JUP_API_KEY` | | — | Jupiter API key |
+| `JUP_BASE` | | `https://api.jup.ag` | Jupiter base URL |
+| `REDIS_ADDR` | | — | Redis `host:port` |
+| `REDIS_PASSWORD` | | — | Redis password |
+| `TRADE_SIGNAL_CHANNEL` | | `trade_signal` | Input channel (falls back to `REDIS_CHANNEL`) |
+| `TRADE_FILLS_CHANNEL` | | `trade_fills` | Output channel |
+| `TRADE_ERRORS_CHANNEL` | | `trade_errors` | Failed / aborted trades |
+| `CONFIRM_TIMEOUT_SECONDS` | | `90` | Max wait for the on-chain confirmation of a trade |
+| `MAX_OPEN_POSITIONS` | | `5` | Positions open at the same time; `0` disables |
+| `MAX_DAILY_SPEND_SOL` | | `1` | SOL spent on BUYs in the last 24h; `0` disables |
+| `MAX_DAILY_LOSS_SOL` | | `0.1` | Stop buying after losing this much in 24h; `0` disables |
+| `MAX_PRICE_IMPACT_PCT` | | `0.25` | Abort a BUY above this impact |
+| `MAX_SELL_PRICE_IMPACT_PCT` | | `1` | Abort a SELL above this impact (`1` = always sell) |
+| `ULTRA_SLIPPAGE_BPS` | | auto | Manual slippage (0–10000) |
+| `ULTRA_PRIORITY_FEE_LAMPORTS` | | auto | Manual priority fee |
+| `ULTRA_JITO_TIP_LAMPORTS` | | — | Jito tip (≥ 1000) |
+| `ULTRA_BROADCAST_FEE_TYPE` | | — | Ultra broadcast fee type |
+| `ULTRA_RECEIVER` / `ULTRA_PAYER` / `ULTRA_CLOSE_AUTHORITY` | | — | Advanced Ultra params |
+| `ULTRA_REFERRAL_ACCOUNT` / `ULTRA_REFERRAL_FEE` | | — | Jupiter referral |
+| `ULTRA_EXCLUDE_ROUTERS` / `ULTRA_EXCLUDE_DEXES` | | — | Routing exclusions |
+
+² `false` when unset, so existing setups keep trading; the `.env.example` template ships with `true`.
+</details>
+
+<details>
+<summary><b>recorder</b></summary>
+
+| Variable | Required | Default | Description |
+|---|:---:|---|---|
+| `REDIS_ADDR` / `REDIS_PASSWORD` / `REDIS_DB` | | `redis://localhost:6379` | Redis |
+| `DATABASE_URL` | | — | Postgres URL. Without it, the standard `PGHOST`, `PGUSER`, `PGPASSWORD`… are used, as compose does |
+| `JUP_API_KEY` / `JUP_BASE` | | — / `https://api.jup.ag` | Price lookups; they work without a key |
+| `MARKS_INTERVAL_SECONDS` | | `10` | How often the value of open positions is saved |
+| `POSTGRES_PASSWORD` (root `.env`) | | `solana` | Set when the database is first created |
+
+Tables: `tokens`, `decisions`, `price_checks`, `trades`, `trade_errors`, `price_marks`, and the view `positions`
+(entry, exit and PnL of each one). The schema is in [`recorder/migrations`](recorder/migrations) and is applied on start.
+</details>
+
+<details>
+<summary><b>dashboard</b></summary>
+
+| Variable | Required | Default | Description |
+|---|:---:|---|---|
+| `REDIS_ADDR` / `REDIS_PASSWORD` / `REDIS_DB` | | `redis://localhost:6379` | Redis |
+| `TRADE_DECISIONS_CHANNEL` / `TRADE_FILLS_CHANNEL` / `TRADE_ERRORS_CHANNEL` | | defaults | Channels to display |
+| `LISTEN_ADDR` | | `:8080` | HTTP address inside the container |
+| `EVENT_BUFFER` | | `200` | Events replayed to a new browser tab |
+| `POSITIONS_POLL_SECONDS` | | `2` | Positions refresh interval |
+| `DASHBOARD_PORT` (root `.env`) | | `8080` | Host port, always bound to `127.0.0.1` |
+</details>
+
+<details>
+<summary><b>position-manager</b></summary>
+
+| Variable | Required | Default | Description |
+|---|:---:|---|---|
+| `REDIS_ADDR` | | `redis://redis:6379` | Redis URL or `host:port` |
+| `REDIS_PASSWORD` / `REDIS_DB` | | — / `0` | Redis auth / db |
+| `TRADE_FILLS_CHANNEL` | | `trade_fills` | Input channel |
+| `TRADE_SIGNAL_CHANNEL` | | `trade_signal` | Output channel (SELL) |
+| `JUP_API_KEY` / `JUP_BASE` | | — / `https://api.jup.ag` | Jupiter |
+| `TAKER_PUBKEY` | | — | Public key of the wallet (improves quotes) |
+| `OUTPUT_MINT` | | WSOL | Sell back to this mint |
+| `TAKE_PROFIT_PCT` | | `0.20` | Take profit |
+| `STOP_LOSS_PCT` | | `0.10` | Stop loss |
+| `MAX_HOLD_SECONDS` | | `600` | Max hold time (0 = disabled) |
+| `TRAIL_ACTIVATE_PCT` | | `0.10` | Peak needed to arm the trailing stop |
+| `TRAIL_DROP_PCT` | | `0.06` | Drop from peak that triggers the sell |
+| `CHECK_INTERVAL_SECONDS` | | `2` | Mark-to-market interval |
+| `SELL_RETRY_SECONDS` | | `30` | Wait this long for a SELL fill before sending the SELL again |
+</details>
+
+<details>
+<summary><b>Event bus (all services)</b></summary>
+
+| Variable | Default | Description |
+|---|---|---|
+| `STREAM_MAXLEN` | `10000` | Approximate max length of each stream |
+| `PUBSUB_MIRROR` | `true` | Also `PUBLISH` every message (for `redis-cli SUBSCRIBE` and older tools) |
+| `CONSUMER_NAME` | `main` | Consumer name in the group; set it only when running replicas |
+| `MAX_SIGNAL_AGE_SECONDS` (executor) | `30` | Ignore trade signals older than this; `0` disables |
+</details>
+
+## 🛠 Make targets
+
+| Command | What it does |
+|---|---|
+| `make setup` | Create every `.env` from its template (never overwrites) |
+| `make pull up` | Pull prebuilt images and start everything |
+| `make up-dry` | Start with the executor forced into `DRY_RUN` |
+| `make logs` / `make ps` / `make down` | Follow logs / status / stop |
+| `make dashboard` | Open the dashboard |
+| `make demo` / `make demo-clean` | Sample events + demo positions for the dashboard |
+| `make watch-decisions` / `make watch-trades` / `make positions` | Inspect Redis |
+| `make pause` / `make resume` | Kill switch: stop buying / buy again |
+| `make limits` / `make limits-reset` | Show / forget the purchases counted by the account limits |
+| `make report` | Is the risk filter choosing well? (`DAYS=7`) |
+| `make psql` | Open the database |
+| `make lint` / `make test` | `go vet` + `cargo clippy` / `go test` + `cargo test` |
+
+## 🖥 Running without Docker
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d redis postgres   # on localhost only
+
+# Rust services (Rust ≥ 1.85)
+(cd solana-scanner && RUST_LOG=info cargo run --release)
+(cd risk-guard     && RUST_LOG=info cargo run --release)
+
+# Go services (Go ≥ 1.24)
+(cd solana-executor  && go run .)
+(cd position-manager && go run .)
+(cd recorder && DATABASE_URL=postgres://solana:solana@localhost:5432/solana go run .)
+```
+
+Outside Docker, point `REDIS_ADDR` to `localhost` (`redis://localhost:6379` for the URL-based services,
+`localhost:6379` for the executor).
+
+## 🔐 Security
+
+- **Only `solana-executor` ever sees the private key.** Everything else uses public keys.
+- `.env` files are git-ignored and docker-ignored — keys are injected at runtime, never baked into images.
+- CI runs [gitleaks](https://github.com/gitleaks/gitleaks) on every push and PR; please install the
+  pre-commit hook described in [CONTRIBUTING.md](CONTRIBUTING.md).
+- Redis is the control plane: **anyone who can publish to `trade_signal` can trade with your wallet.**
+  Never expose port 6379 publicly; set a password in production.
+- RPC URLs usually carry your API key in the query string — avoid pasting them in issues or logs.
+
+### Account limits
+
+The executor holds the key, so it has the last word on every BUY, wherever the signal came from. **SELLs are never
+limited.** The limits are on by default and survive restarts.
+
+- **Kill switch:** `make pause` stops all buying at once, `make resume` allows it again. The dashboard shows `PAUSED`.
+- **`MAX_OPEN_POSITIONS`:** a BUY takes its slot before the order is sent, so a burst of signals can't exceed it. A
+  second BUY of a token you already hold is refused.
+- **`MAX_DAILY_SPEND_SOL`:** what was spent on BUYs in the last 24h, whatever came back.
+- **`MAX_DAILY_LOSS_SOL`:** net result of the last 24h. Open positions count at their current price, or as worth
+  nothing when they can't be priced, so a token that collapses and can't be sold is not a hidden loss.
+
+If the limits can't be read, nothing is bought. A blocked BUY goes to `trade_errors` with `stage: "guard"`. Network
+fees and account rent (about 0.002 SOL per new token) are not included. Run a single executor per wallet.
+
+Found a vulnerability? See [SECURITY.md](SECURITY.md).
+
+## 🚧 Known limitations
+
+Being honest about the current state helps contributors pick what to work on:
+
+- Sources covered: Pump.fun graduations (30 to 50 an hour) and Raydium AMM V4 (about one a day), measured in
+  December 2026. Raydium CPMM / LaunchLab, Meteora and tokens still on the Pump.fun curve are not covered yet.
+- Liquidity is checked when the token is approved, not afterwards. Most graduated tokens lose nearly all of it within
+  hours (35 of 44 sampled), so positions are exposed to a sudden drain.
+- If the executor is killed between `/execute` and the on-chain confirmation, or `/execute` never answers, that trade's
+  fill is not recorded, so its tokens have no stop loss. The money still counts against the daily spend.
+- `REDIS_PASSWORD` is not wired into the Rust services yet (use a `redis://:password@host:port` URL).
+- Test coverage is partial: the risk scoring (#27) and the exit rules (#28) are not covered yet.
+
+## 🗺 Roadmap
+
+The plan from here: a self-custodial, open-core platform with more launch sources (Pump.fun, PumpSwap,
+Meteora), a full Token Intel report, YAML strategy profiles, measured paper trading, Telegram alerts with
+one-tap actions, a web app, and SDKs for strategy plugins.
+
+**→ Full plan in [ROADMAP.md](ROADMAP.md)**, tracked as [milestones](https://github.com/Sanpeta/trading-crypto-solana/milestones).
+Want to help? Pick a `good first issue` and comment that you are on it 🙌
+
+## 📁 Project structure
+
+```
+.
+├── docker-compose.yml          # Redis + Postgres + 6 services (prebuilt images or --build)
+├── docker-compose.dry-run.yml  # overlay forcing DRY_RUN
+├── docker-compose.dev.yml      # overlay publishing Redis and Postgres on localhost
+├── Makefile                    # make setup / pull / up / logs / test …
+├── CHANGELOG.md
+├── .env.example                # compose-level vars (REDIS_PASSWORD)
+├── solana-scanner/             # 🦀 new token listener (src/sources/: one file per source)
+│   ├── src/main.rs
+│   └── .env.example
+├── risk-guard/                 # 🦀 risk scoring + Jupiter quote
+│   ├── src/main.rs
+│   └── .env.example
+├── solana-executor/            # 🐹 Jupiter Ultra order/sign/execute
+│   ├── main.go
+│   └── .env.example
+├── position-manager/           # 🐹 TP/SL/trailing/max-hold
+│   ├── main.go
+│   └── .env.example
+├── recorder/                   # 🐹 permanent record in Postgres + filter report
+├── dashboard/                  # 🐹 read-only live web UI (SSE)
+│   ├── main.go
+│   └── web/index.html
+├── scripts/demo-events.sh      # sample events for the dashboard
+└── .github/                    # CI, issue & PR templates, dependabot
+```
+
+## 🤝 Contributing
+
+Contributions are very welcome — new scanners, risk checks, exit strategies, tests, docs and translations.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) to get started, and please **never include real keys** in a PR.
+
+If this project is useful to you, consider giving it a ⭐ — it helps others find it.
+
+## 📄 License
+
+[MIT](LICENSE) © Sidnei de Souza Junior
+
+Not affiliated with Solana Foundation, Jupiter, Raydium or Helius.
+
+
+---
+
+### 📡 Follow
+
+free trading signals — daily picks → https://194-242-56-10.sslip.io/m/gh

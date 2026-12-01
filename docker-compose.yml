@@ -1,0 +1,164 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+# Prebuilt images (fast):   docker compose pull && docker compose up -d
+# Build from source:        docker compose up -d --build
+# Pin a release:            TAG=0.2.0 docker compose up -d
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: solana-redis
+    # No published port: whoever can publish here can make the executor trade.
+    # To reach it from the host, add docker-compose.dev.yml.
+    volumes:
+      - redis_data:/data
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    command: >
+      sh -c 'if [ -n "$$REDIS_PASSWORD" ];
+             then redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD";
+             else redis-server --appendonly yes;
+             fi'
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  scanner:
+    image: ghcr.io/sanpeta/trading-crypto-solana-solana-scanner:${TAG:-latest}
+    build:
+      context: .
+      dockerfile: solana-scanner/Dockerfile
+    container_name: solana-scanner
+    env_file:
+      - solana-scanner/.env
+    environment:
+      # dentro do docker compose, NÃO use localhost:
+      REDIS_ADDR: redis://redis:6379
+      # canal de saída do scanner:
+      REDIS_CHANNEL: trade_signal_raw
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  risk_guard:
+    image: ghcr.io/sanpeta/trading-crypto-solana-risk-guard:${TAG:-latest}
+    build:
+      context: .
+      dockerfile: risk-guard/Dockerfile
+    container_name: risk-guard
+    env_file:
+      - risk-guard/.env
+    environment:
+      REDIS_ADDR: redis://redis:6379
+
+      TRADE_SIGNAL_RAW_CHANNEL: trade_signal_raw
+      TRADE_SIGNAL_CHANNEL: trade_signal
+      TRADE_REJECT_CHANNEL: trade_reject
+      TRADE_DECISIONS_CHANNEL: trade_decisions
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  executor:
+    image: ghcr.io/sanpeta/trading-crypto-solana-solana-executor:${TAG:-latest}
+    build:
+      context: .
+      dockerfile: solana-executor/Dockerfile
+    container_name: solana-executor
+    env_file:
+      - solana-executor/.env
+    environment:
+      # executor (Go) quer host:port
+      REDIS_ADDR: redis:6379
+
+      # canal que ele consome (BUY/SELL)
+      TRADE_SIGNAL_CHANNEL: trade_signal
+
+      # canal onde ele publica fills (BUY/SELL executados)
+      TRADE_FILLS_CHANNEL: trade_fills
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  position_manager:
+    image: ghcr.io/sanpeta/trading-crypto-solana-position-manager:${TAG:-latest}
+    build:
+      context: .
+      dockerfile: position-manager/Dockerfile
+    container_name: position-manager
+    env_file:
+      - position-manager/.env
+    environment:
+      REDIS_ADDR: redis://redis:6379
+      TRADE_FILLS_CHANNEL: trade_fills
+      TRADE_SIGNAL_CHANNEL: trade_signal
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  dashboard:
+    image: ghcr.io/sanpeta/trading-crypto-solana-dashboard:${TAG:-latest}
+    build:
+      context: .
+      dockerfile: dashboard/Dockerfile
+    container_name: dashboard
+    env_file:
+      - path: dashboard/.env
+        required: false
+    environment:
+      REDIS_ADDR: redis://redis:6379
+    ports:
+      # bound to localhost only: the dashboard has no authentication
+      - "127.0.0.1:${DASHBOARD_PORT:-8080}:8080"
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: solana-postgres
+    # no published port: use `make psql`
+    environment:
+      POSTGRES_USER: solana
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-solana}
+      POSTGRES_DB: solana
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "solana", "-h", "127.0.0.1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  recorder:
+    image: ghcr.io/sanpeta/trading-crypto-solana-recorder:${TAG:-latest}
+    build:
+      context: .
+      dockerfile: recorder/Dockerfile
+    container_name: recorder
+    env_file:
+      - path: recorder/.env
+        required: false
+    environment:
+      REDIS_ADDR: redis://redis:6379
+      PGHOST: postgres
+      PGUSER: solana
+      PGPASSWORD: ${POSTGRES_PASSWORD:-solana}
+      PGDATABASE: solana
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
